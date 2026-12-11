@@ -1,0 +1,6 @@
+{
+  "name": "WinPari",
+  "description": "WinPari Tanzania & Uganda sportsbook, live odds, betslip, Aviator, and casino games.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
