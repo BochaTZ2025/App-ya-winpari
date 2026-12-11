@@ -32,3 +32,11 @@ dist-ssr
 *.sw?
 
 .env
+debug.keystore
+.gradle/
+.kotlin/
+build/
+app/build/
+.build-outputs/
+*.apk
+*.aab
