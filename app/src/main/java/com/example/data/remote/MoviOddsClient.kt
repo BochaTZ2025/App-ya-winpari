@@ -14,10 +14,13 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.PushbackInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.zip.GZIPInputStream
@@ -35,11 +38,16 @@ object MoviOddsClient {
     private const val PLACEHOLDER_KEY = "MOVIODDS_API_KEY_PLACEHOLDER"
 
     suspend fun fetchSoccerMatchesAndOdds(): MoviOddsSyncPayload = coroutineScope {
+        val apiKey = BuildConfig.MOVIODDS_API_KEY.trim()
+        if (apiKey.isEmpty() || apiKey == PLACEHOLDER_KEY) {
+            throw IllegalStateException("MoviOdds API key missing (configure MOVIODDS_API_KEY in Secrets)")
+        }
+
         val preMatchJob = async(Dispatchers.IO) {
-            requestJson("$BASE_URL/odds?sport=soccer&groups=40")
+            requestJson("$BASE_URL/odds?sport=soccer&groups=40", apiKey)
         }
         val inPlayJob = async(Dispatchers.IO) {
-            runCatching { requestJson("$BASE_URL/odds?sport=soccer&in_play=1&groups=1777") }.getOrNull()
+            runCatching { requestJson("$BASE_URL/odds?sport=soccer&in_play=1&groups=1777", apiKey) }.getOrNull()
         }
 
         val preRoot = preMatchJob.await()
@@ -134,15 +142,25 @@ object MoviOddsClient {
             }
 
             val status = if (inPlay) "live" else "upcoming"
+            val scoreStr = obj.optString("score").trim()
+            val splitScore = if (scoreStr.contains("-")) {
+                scoreStr.split("-", limit = 2).let { parts ->
+                    parts.getOrNull(0)?.trim()?.toIntOrNull() to parts.getOrNull(1)?.trim()?.toIntOrNull()
+                }
+            } else {
+                null to null
+            }
             val scoreObj = obj.optJSONObject("scores")
             val homeScore = when {
                 obj.has("home_score") && !obj.isNull("home_score") -> obj.optInt("home_score")
+                splitScore.first != null -> splitScore.first
                 scoreObj != null && scoreObj.has("home") -> scoreObj.optInt("home")
                 inPlay -> 0
                 else -> null
             }
             val awayScore = when {
                 obj.has("away_score") && !obj.isNull("away_score") -> obj.optInt("away_score")
+                splitScore.second != null -> splitScore.second
                 scoreObj != null && scoreObj.has("away") -> scoreObj.optInt("away")
                 inPlay -> 0
                 else -> null
@@ -336,27 +354,21 @@ object MoviOddsClient {
         }
     }
 
-    private suspend fun requestJson(urlStr: String): Any = withContext(Dispatchers.IO) {
+    private suspend fun requestJson(urlStr: String, apiKey: String): Any = withContext(Dispatchers.IO) {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
+            instanceFollowRedirects = true
             connectTimeout = 12_000
             readTimeout = 15_000
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Accept-Encoding", "gzip")
             setRequestProperty("User-Agent", "WinPariAndroid/1.0")
-            val apiKey = BuildConfig.MOVIODDS_API_KEY.trim()
-            if (apiKey.isNotEmpty() && apiKey != PLACEHOLDER_KEY) {
-                setRequestProperty("X-API-Key", apiKey)
-            }
+            setRequestProperty("X-API-Key", apiKey)
         }
         try {
             val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-            val decoded = if (conn.contentEncoding?.contains("gzip", ignoreCase = true) == true) {
-                GZIPInputStream(stream)
-            } else {
-                stream
-            }
+            val rawStream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val decoded = wrapGzipIfNeeded(rawStream)
             val body = BufferedReader(InputStreamReader(decoded, Charsets.UTF_8)).use { it.readText() }
             if (code !in 200..299) {
                 val msg = runCatching { JSONObject(body).optString("error").ifBlank { JSONObject(body).optString("message") } }.getOrNull()
@@ -369,9 +381,20 @@ object MoviOddsClient {
         }
     }
 
+    private fun wrapGzipIfNeeded(input: InputStream): InputStream {
+        val pb = PushbackInputStream(input, 2)
+        val sig = ByteArray(2)
+        val read = pb.read(sig)
+        if (read > 0) pb.unread(sig, 0, read)
+        val hasGzipMagic = read == 2 && sig[0] == 0x1f.toByte() && sig[1] == 0x8b.toByte()
+        return if (hasGzipMagic) GZIPInputStream(pb) else pb
+    }
+
     private fun parseInstantSafe(raw: String): Instant? {
         if (raw.isBlank()) return null
-        return runCatching { Instant.parse(raw) }.getOrNull()
+        return runCatching { Instant.parse(raw) }.getOrElse {
+            runCatching { OffsetDateTime.parse(raw).toInstant() }.getOrNull()
+        }
     }
 
     private fun slugify(value: String): String {

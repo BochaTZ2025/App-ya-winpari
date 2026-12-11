@@ -408,16 +408,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     refreshLeagueCatalogue()
                 }
                 if (manual) {
-                    if (anyMatches || errors.isEmpty()) {
-                        val msg = if (lang.value == Lang.SW) {
-                            "Odds zimesasishwa: mechi $totalLive Live, $totalUpcoming Zijazo"
-                        } else {
-                            "Odds synced: $totalLive live, $totalUpcoming upcoming"
+                    val msg = when {
+                        anyMatches && errors.isNotEmpty() -> {
+                            val prefix = if (lang.value == Lang.SW) {
+                                "Zimesasishwa: $totalLive Live, $totalUpcoming Zijazo"
+                            } else {
+                                "Synced: $totalLive live, $totalUpcoming upcoming"
+                            }
+                            "$prefix · ${errors.joinToString("; ")}"
                         }
-                        showToast(msg)
-                    } else {
-                        showToast(errors.joinToString(" | "))
+                        anyMatches || errors.isEmpty() -> {
+                            if (lang.value == Lang.SW) {
+                                "Odds zimesasishwa: mechi $totalLive Live, $totalUpcoming Zijazo"
+                            } else {
+                                "Odds synced: $totalLive live, $totalUpcoming upcoming"
+                            }
+                        }
+                        else -> errors.joinToString(" | ")
                     }
+                    showToast(msg)
                 }
             } finally {
                 _moviOddsSyncing.value = false

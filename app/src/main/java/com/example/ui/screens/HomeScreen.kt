@@ -93,8 +93,9 @@ private val BAND_SPORTS = listOf(
     "football" to "Football",
     "basketball" to "Basketball",
     "tennis" to "Tennis",
-    "american_football" to "NFL",
     "hockey" to "Hockey",
+    "handball" to "Handball",
+    "american_football" to "NFL",
     "baseball" to "Baseball",
     "efootball" to "eFootball"
 )

@@ -74,8 +74,9 @@ private val UPCOMING_SPORTS = listOf(
     "football" to "⚽ Football",
     "basketball" to "🏀 Basketball",
     "tennis" to "🎾 Tennis",
-    "american_football" to "🏈 NFL / NCAAF",
     "hockey" to "🏒 Hockey",
+    "handball" to "🤾 Handball",
+    "american_football" to "🏈 NFL / NCAAF",
     "baseball" to "⚾ Baseball",
     "efootball" to "🎮 eFootball"
 )

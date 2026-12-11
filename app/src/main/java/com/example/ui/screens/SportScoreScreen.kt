@@ -335,7 +335,7 @@ fun SportScoreScreen(
                     )
                 }
                 else -> {
-                    items(filteredMatches, key = { "${it.sport}-${it.id}" }) { m ->
+                    items(filteredMatches, key = { "${it.sport}-${it.uniqueKey}" }) { m ->
                         Surface(
                             color = MaterialTheme.colorScheme.surface,
                             shape = RoundedCornerShape(8.dp),
@@ -354,7 +354,7 @@ fun SportScoreScreen(
                                         detailLoading = false
                                     }
                                 }
-                                .testTag("sportscore_match_${m.id}")
+                                .testTag("sportscore_match_${m.uniqueKey}")
                         ) {
                             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Row(

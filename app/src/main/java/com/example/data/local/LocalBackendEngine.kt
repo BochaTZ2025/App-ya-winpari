@@ -321,7 +321,7 @@ class LocalBackendEngine(private val db: WinPariDatabase) {
     suspend fun syncSportScoreUpdates(): Int {
         ensureReady()
         val fetched = buildList {
-            for (sp in listOf("football", "basketball", "tennis")) {
+            for (sp in listOf("football", "basketball", "tennis", "cricket")) {
                 runCatching { SportScoreClient.fetchMatches(sport = sp, limit = 50) }
                     .onSuccess { addAll(it) }
             }

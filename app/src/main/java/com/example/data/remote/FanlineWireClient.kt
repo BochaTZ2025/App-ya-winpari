@@ -12,10 +12,13 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.PushbackInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.zip.GZIPInputStream
@@ -90,12 +93,12 @@ object FanlineWireClient {
         parsePayload(root, usedApiKey = usedKey)
     }
 
-    private fun parsePayload(root: Any, usedApiKey: Boolean): FanlineSyncPayload {
+    internal fun parsePayload(root: Any, usedApiKey: Boolean): FanlineSyncPayload {
         val now = Instant.now()
         val eventsById = linkedMapOf<String, EventAccumulator>()
 
         if (root is JSONObject) {
-            // 1) Ingest explicit events list if present (/v1/{state}/events or /v1/{state}/markets)
+            // 1) Ingest explicit events list if present (/v1/{state}/events)
             val eventsArr = root.optJSONArray("events")
             if (eventsArr != null) {
                 for (i in 0 until eventsArr.length()) {
@@ -110,7 +113,11 @@ object FanlineWireClient {
                     val (home, away) = extractTeams(ev, fixture)
                     if (home.isBlank() || away.isBlank()) continue
                     val key = rawId.ifBlank { "${slugify(home)}-vs-${slugify(away)}" }
-                    val league = ev.optString("league").ifBlank { ev.optString("competition") }.ifBlank { "FanDuel Sportsbook" }.trim()
+                    val league = ev.optString("league")
+                        .ifBlank { ev.optString("competition") }
+                        .ifBlank { ev.optString("sport") }
+                        .ifBlank { "FanDuel Sportsbook" }
+                        .trim()
                     val sportRaw = ev.optString("sport").ifBlank { league }
                     val sport = mapSport(sportRaw)
                     val inPlay = ev.optBoolean("inplay", false) || ev.optBoolean("in_play", false) || ev.optBoolean("live", false)
@@ -136,8 +143,9 @@ object FanlineWireClient {
                 }
             }
 
-            // 2) Ingest markets array (/v1/{state}/markets, /v1/board.json, /odds.json)
-            val marketsArr = root.optJSONArray("markets")
+            // 2) Ingest fixtures / markets array (/odds.json uses "fixtures", /v1/* uses "markets"/"board")
+            val marketsArr = root.optJSONArray("fixtures")
+                ?: root.optJSONArray("markets")
                 ?: root.optJSONArray("ticks")
                 ?: root.optJSONArray("data")
                 ?: root.optJSONArray("board")
@@ -256,14 +264,18 @@ object FanlineWireClient {
 
             // Some payloads nest markets inside an event object
             val nestedMarkets = mk.optJSONArray("markets")
-            val hasDirectSelections = mk.has("selections") || mk.has("runners") || mk.has("outcomes")
+            val hasDirectSelections = mk.has("prices") || mk.has("selections") || mk.has("runners") || mk.has("outcomes")
             if (nestedMarkets != null && !hasDirectSelections) {
                 val eventId = mk.optString("event_id").ifBlank { mk.optString("id") }.trim()
                 val fixture = mk.optString("fixture").ifBlank { mk.optString("event") }.ifBlank { mk.optString("name") }.trim()
                 val (home, away) = extractTeams(mk, fixture)
                 if (home.isBlank() || away.isBlank()) continue
                 val key = eventId.ifBlank { "${slugify(home)}-vs-${slugify(away)}" }
-                val league = mk.optString("league").ifBlank { mk.optString("competition") }.ifBlank { "FanDuel Sportsbook" }.trim()
+                val league = mk.optString("league")
+                    .ifBlank { mk.optString("competition") }
+                    .ifBlank { mk.optString("sport") }
+                    .ifBlank { "FanDuel Sportsbook" }
+                    .trim()
                 val sport = mapSport(mk.optString("sport").ifBlank { league })
                 val inPlay = mk.optBoolean("inplay", false) || mk.optBoolean("in_play", false) || mk.optBoolean("live", false)
                 val kickoff = parseInstantSafe(
@@ -292,8 +304,8 @@ object FanlineWireClient {
             }
 
             val rawEventId = mk.optString("event_id").trim()
-            val fixture = mk.optString("event")
-                .ifBlank { mk.optString("fixture") }
+            val fixture = mk.optString("fixture")
+                .ifBlank { mk.optString("event") }
                 .ifBlank { mk.optString("match") }
                 .trim()
             val (home, away) = extractTeams(mk, fixture)
@@ -317,7 +329,6 @@ object FanlineWireClient {
                 val kickoff = parseInstantSafe(
                     mk.optString("start_time")
                         .ifBlank { mk.optString("commence_time") }
-                        .ifBlank { mk.optString("updated_at") }
                 ) ?: if (inPlay) now.minus(15, ChronoUnit.MINUTES) else now.plus(3, ChronoUnit.HOURS)
 
                 eventsById[key] = EventAccumulator(
@@ -360,17 +371,28 @@ object FanlineWireClient {
             val category = mk.optString("category").trim().lowercase(Locale.ROOT)
             val period = mk.optString("period").trim().lowercase(Locale.ROOT)
 
+            val selectionsArr = mk.optJSONArray("prices")
+                ?: mk.optJSONArray("selections")
+                ?: mk.optJSONArray("runners")
+                ?: mk.optJSONArray("outcomes")
+                ?: return@forEachIndexed
+
+            val is3WayMoneyline = rawName.equals("Moneyline (3-way)", ignoreCase = true) ||
+                rawName.equals("Moneyline Inc Tie", ignoreCase = true) ||
+                rawName.equals("3-way Moneyline", ignoreCase = true) ||
+                rawName.equals("Full Time Result", ignoreCase = true) ||
+                rawName.equals("Match Result", ignoreCase = true) ||
+                rawName.equals("1X2", ignoreCase = true) ||
+                rawName.equals("Match Winner", ignoreCase = true)
+
             val isMainMoneyline = (period.isBlank() || period == "game" || period == "ft" || period == "full_time") && (
                 category == "moneyline" ||
-                    rawName.equals("Moneyline", ignoreCase = true) ||
-                    rawName.equals("Match Result", ignoreCase = true) ||
-                    rawName.equals("Full Time Result", ignoreCase = true) ||
-                    rawName.equals("1X2", ignoreCase = true) ||
-                    rawName.equals("Match Winner", ignoreCase = true)
+                    is3WayMoneyline ||
+                    rawName.equals("Moneyline", ignoreCase = true)
                 )
 
             val marketName = when {
-                isMainMoneyline && sportSlug == "football" -> "1X2"
+                isMainMoneyline && (sportSlug == "football" || sportSlug == "handball" || is3WayMoneyline || selectionsArr.length() == 3) -> "1X2"
                 isMainMoneyline -> "Moneyline"
                 rawName.isNotBlank() -> rawName
                 else -> "Market ${idx + 1}"
@@ -378,13 +400,9 @@ object FanlineWireClient {
 
             if (!seenMarketNames.add(marketName)) return@forEachIndexed
 
-            val selectionsArr = mk.optJSONArray("selections")
-                ?: mk.optJSONArray("runners")
-                ?: mk.optJSONArray("outcomes")
-                ?: return@forEachIndexed
-
+            val totalCount = selectionsArr.length()
             val odds = mutableListOf<Odd>()
-            for (j in 0 until selectionsArr.length()) {
+            for (j in 0 until totalCount) {
                 val sel = selectionsArr.optJSONObject(j) ?: continue
                 val selStatus = sel.optString("status").trim().uppercase(Locale.ROOT)
                 if (selStatus == "SUSPENDED" || selStatus == "CLOSED" || sel.optBoolean("suspended", false)) {
@@ -408,6 +426,12 @@ object FanlineWireClient {
                             rawSelName.equals("Tie", ignoreCase = true) ||
                             rawSelName.equals("X", ignoreCase = true) -> "X" to 2
                         rawSelName.equals(away, ignoreCase = true) || rawSelName == "2" -> "2" to 3
+                        rawSelName.isBlank() && totalCount == 3 -> when (j) {
+                            0 -> "1" to 1
+                            1 -> "X" to 2
+                            else -> "2" to 3
+                        }
+                        rawSelName.isBlank() && totalCount == 2 -> if (j == 0) "1" to 1 else "2" to 2
                         else -> rawSelName.ifBlank { "${j + 1}" } to (j + 1)
                     }
                 } else if (marketName == "Moneyline") {
@@ -415,10 +439,20 @@ object FanlineWireClient {
                         rawSelName.equals(home, ignoreCase = true) -> "1" to 1
                         rawSelName.equals("Draw", ignoreCase = true) || rawSelName.equals("Tie", ignoreCase = true) -> "X" to 2
                         rawSelName.equals(away, ignoreCase = true) -> "2" to 3
+                        rawSelName.isBlank() && totalCount == 2 -> if (j == 0) "1" to 1 else "2" to 2
+                        rawSelName.isBlank() && totalCount == 3 -> when (j) {
+                            0 -> "1" to 1
+                            1 -> "X" to 2
+                            else -> "2" to 3
+                        }
                         else -> rawSelName.ifBlank { "${j + 1}" } to (j + 1)
                     }
+                } else if (marketName.contains("Total", ignoreCase = true) && rawSelName.isBlank() && totalCount == 2) {
+                    if (j == 0) "Over" to 1 else "Under" to 2
+                } else if (marketName.contains("Spread", ignoreCase = true) && rawSelName.isBlank() && totalCount == 2) {
+                    if (j == 0) "1 (Spread)" to 1 else "2 (Spread)" to 2
                 } else {
-                    val base = rawSelName.ifBlank { "Pick ${j + 1}" }
+                    val base = rawSelName.ifBlank { if (totalCount == 2) if (j == 0) "1" else "2" else "Pick ${j + 1}" }
                     val formatted = if (handicap.isNotBlank() && !base.contains(handicap)) "$base ($handicap)" else base
                     formatted to (j + 1)
                 }
@@ -472,7 +506,7 @@ object FanlineWireClient {
             sel.has("american") && !sel.isNull("american") -> {
                 val s = sel.optString("american").trim()
                 if (s.equals("EVEN", ignoreCase = true) || s.equals("EV", ignoreCase = true)) 100
-                else s.removePrefix("+").toIntOrNull() ?: sel.optInt("american", 0)
+                else s.removePrefix("+").toDoubleOrNull()?.toInt() ?: sel.optInt("american", 0)
             }
             else -> 0
         }
@@ -516,7 +550,8 @@ object FanlineWireClient {
     private fun mapSport(raw: String): SportMapping {
         val s = raw.lowercase(Locale.ROOT)
         return when {
-            s.contains("soccer") || s.contains("mls") || s.contains("premier") || s.contains("uefa") || s.contains("liga") || s.contains("serie") -> {
+            s.contains("soccer") || s.contains("football") && !s.contains("american") ||
+                s.contains("mls") || s.contains("premier") || s.contains("uefa") || s.contains("liga") || s.contains("serie") -> {
                 SportMapping("sp-fb", "Football", "football", "⚽")
             }
             s.contains("basketball") || s.contains("nba") || s.contains("ncaab") || s.contains("wnba") || s.contains("euroleague") -> {
@@ -524,6 +559,9 @@ object FanlineWireClient {
             }
             s.contains("tennis") || s.contains("atp") || s.contains("wta") || s.contains("grand slam") -> {
                 SportMapping("sp-tn", "Tennis", "tennis", "🎾")
+            }
+            s.contains("handball") -> {
+                SportMapping("sp-hb", "Handball", "handball", "🤾")
             }
             s.contains("american football") || s.contains("nfl") || s.contains("ncaaf") || s.contains("college football") -> {
                 SportMapping("sp-af", "American Football", "american_football", "🏈")
@@ -553,12 +591,13 @@ object FanlineWireClient {
 
     private fun isTopLeague(league: String): Boolean {
         val l = league.lowercase(Locale.ROOT)
-        return listOf("nfl", "nba", "nhl", "mlb", "premier league", "champions league", "mls", "atp", "wta").any { l.contains(it) }
+        return listOf("nfl", "nba", "nhl", "mlb", "premier league", "champions league", "mls", "atp", "wta", "soccer", "basketball").any { l.contains(it) }
     }
 
     private fun requestJson(urlStr: String, apiKey: String?): Any {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
+            instanceFollowRedirects = true
             connectTimeout = 12_000
             readTimeout = 15_000
             setRequestProperty("Accept", "application/json")
@@ -570,12 +609,8 @@ object FanlineWireClient {
         }
         try {
             val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-            val decoded = if (conn.contentEncoding?.contains("gzip", ignoreCase = true) == true) {
-                GZIPInputStream(stream)
-            } else {
-                stream
-            }
+            val rawStream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val decoded = wrapGzipIfNeeded(rawStream, conn.contentEncoding)
             val body = BufferedReader(InputStreamReader(decoded, Charsets.UTF_8)).use { it.readText() }
             if (code !in 200..299) {
                 val msg = runCatching { JSONObject(body).optString("error").ifBlank { JSONObject(body).optString("message") } }.getOrNull()
@@ -588,13 +623,28 @@ object FanlineWireClient {
         }
     }
 
+    private fun wrapGzipIfNeeded(input: InputStream, contentEncoding: String?): InputStream {
+        val pb = PushbackInputStream(input, 2)
+        val sig = ByteArray(2)
+        val read = pb.read(sig)
+        if (read > 0) pb.unread(sig, 0, read)
+        val hasGzipMagic = read == 2 && sig[0] == 0x1f.toByte() && sig[1] == 0x8b.toByte()
+        return if (hasGzipMagic || (read > 0 && contentEncoding?.contains("gzip", ignoreCase = true) == true && hasGzipMagic)) {
+            GZIPInputStream(pb)
+        } else {
+            pb
+        }
+    }
+
     private fun optNullableInt(obj: JSONObject, key: String): Int? {
         return if (obj.has(key) && !obj.isNull(key)) obj.optInt(key) else null
     }
 
     private fun parseInstantSafe(raw: String): Instant? {
         if (raw.isBlank()) return null
-        return runCatching { Instant.parse(raw) }.getOrNull()
+        return runCatching { Instant.parse(raw) }.getOrElse {
+            runCatching { OffsetDateTime.parse(raw).toInstant() }.getOrNull()
+        }
     }
 
     private fun slugify(value: String): String {

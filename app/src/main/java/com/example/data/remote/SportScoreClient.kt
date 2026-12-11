@@ -1,11 +1,15 @@
 package com.example.data.remote
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.PushbackInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -26,7 +30,10 @@ data class SportScoreMatch(
     val competitionCountry: String,
     val competitionSlug: String,
     val kickoffIso: String
-)
+) {
+    val uniqueKey: String
+        get() = id.ifBlank { slug }.ifBlank { "$homeName-$awayName" }
+}
 
 data class SportScoreIncident(
     val minute: String,
@@ -78,31 +85,58 @@ data class SportScoreLeaguePreset(
 )
 
 object SportScoreClient {
-    private const val BASE_URL = "https://sportscore.com/api/widget"
+    private const val WIDGET_BASE_URL = "https://sportscore.com/api/widget"
+    private const val API_V1_BASE_URL = "https://sportscore.com/api/v1"
 
     val POPULAR_LEAGUES = listOf(
-        SportScoreLeaguePreset("premier-league", "football", "Premier League"),
+        SportScoreLeaguePreset("english-premier-league", "football", "Premier League"),
         SportScoreLeaguePreset("uefa-champions-league", "football", "Champions League"),
-        SportScoreLeaguePreset("la-liga", "football", "La Liga"),
-        SportScoreLeaguePreset("serie-a", "football", "Serie A"),
+        SportScoreLeaguePreset("spanish-la-liga", "football", "La Liga"),
+        SportScoreLeaguePreset("italian-serie-a", "football", "Serie A"),
         SportScoreLeaguePreset("bundesliga", "football", "Bundesliga"),
-        SportScoreLeaguePreset("ligue-1", "football", "Ligue 1"),
-        SportScoreLeaguePreset("nba", "basketball", "NBA")
+        SportScoreLeaguePreset("french-ligue-1", "football", "Ligue 1"),
+        SportScoreLeaguePreset("uefa-europa-league", "football", "Europa League"),
+        SportScoreLeaguePreset("national-basketball-association", "basketball", "NBA")
     )
 
-    suspend fun fetchMatches(sport: String = "football", limit: Int = 50): List<SportScoreMatch> =
-        withContext(Dispatchers.IO) {
-            val s = URLEncoder.encode(sport, "UTF-8")
-            val root = requestJson("$BASE_URL/matches/?sport=$s&limit=${limit.coerceIn(1, 50)}&src=winpari")
+    suspend fun fetchMatches(sport: String = "football", limit: Int = 50): List<SportScoreMatch> = coroutineScope {
+        val s = URLEncoder.encode(sport, "UTF-8")
+        val clamped = limit.coerceIn(1, 50)
+
+        val liveDeferred = async(Dispatchers.IO) {
+            runCatching { requestJson("$API_V1_BASE_URL/fixtures/?sport=$s&status=live&limit=$clamped&src=winpari") }
+        }
+        val upcomingDeferred = async(Dispatchers.IO) {
+            runCatching { requestJson("$API_V1_BASE_URL/fixtures/?sport=$s&status=upcoming&limit=$clamped&src=winpari") }
+        }
+        val widgetDeferred = async(Dispatchers.IO) {
+            runCatching { requestJson("$WIDGET_BASE_URL/matches/?sport=$s&limit=$clamped&src=winpari") }
+        }
+
+        val liveRes = liveDeferred.await()
+        val upcomingRes = upcomingDeferred.await()
+        val widgetRes = widgetDeferred.await()
+
+        val roots = listOfNotNull(liveRes.getOrNull(), upcomingRes.getOrNull(), widgetRes.getOrNull())
+        if (roots.isEmpty()) {
+            val firstError = liveRes.exceptionOrNull() ?: widgetRes.exceptionOrNull() ?: upcomingRes.exceptionOrNull()
+            throw (firstError ?: IllegalStateException("SportScore unavailable"))
+        }
+
+        val merged = linkedMapOf<String, SportScoreMatch>()
+        roots.forEach { root ->
             val arr = extractArray(root, listOf("matches", "events", "data", "results"))
-            buildList {
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let { obj ->
-                        parseMatch(obj, sport)?.let { add(it) }
-                    }
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val parsed = parseMatch(obj, sport) ?: continue
+                val existing = merged[parsed.uniqueKey]
+                if (existing == null || (existing.status != "inprogress" && parsed.status == "inprogress")) {
+                    merged[parsed.uniqueKey] = parsed
                 }
             }
         }
+        merged.values.toList()
+    }
 
     suspend fun fetchMatchDetail(
         sport: String,
@@ -110,29 +144,32 @@ object SportScoreClient {
         slug: String,
         fallback: SportScoreMatch? = null
     ): SportScoreMatchDetail = withContext(Dispatchers.IO) {
+        val cleanId = id.trim()
+        val cleanSlug = slug.trim()
+        val queryParam = when {
+            cleanId.isNotBlank() && !cleanId.contains(" ") -> "id=${URLEncoder.encode(cleanId, "UTF-8")}"
+            cleanSlug.isNotBlank() -> "slug=${URLEncoder.encode(cleanSlug, "UTF-8")}"
+            else -> ""
+        }
+
+        if (queryParam.isBlank()) {
+            return@withContext SportScoreMatchDetail(
+                match = fallback ?: emptyFallbackMatch(sport, cleanId, cleanSlug),
+                incidents = emptyList(),
+                stats = emptyList(),
+                homeLineup = emptyList(),
+                awayLineup = emptyList()
+            )
+        }
+
         val s = URLEncoder.encode(sport, "UTF-8")
-        val qParam = if (slug.isNotBlank()) "slug=${URLEncoder.encode(slug, "UTF-8")}" else "id=${URLEncoder.encode(id, "UTF-8")}"
-        val root = requestJson("$BASE_URL/match/?sport=$s&$qParam&id=${URLEncoder.encode(id, "UTF-8")}&src=winpari")
+        val root = requestJson("$WIDGET_BASE_URL/match/?sport=$s&$queryParam&src=winpari")
         val obj = when (root) {
             is JSONObject -> root.optJSONObject("match") ?: root.optJSONObject("data") ?: root
             else -> JSONObject()
         }
 
-        val parsedMatch = parseMatch(obj, sport) ?: fallback ?: SportScoreMatch(
-            id = id,
-            slug = slug,
-            sport = sport,
-            homeName = "Home",
-            awayName = "Away",
-            homeScore = null,
-            awayScore = null,
-            status = "notstarted",
-            timer = null,
-            competitionName = "SportScore",
-            competitionCountry = "",
-            competitionSlug = "",
-            kickoffIso = ""
-        )
+        val parsedMatch = parseMatch(obj, sport) ?: fallback ?: emptyFallbackMatch(sport, cleanId, cleanSlug)
 
         val incidentsArr = obj.optJSONArray("incidents")
             ?: obj.optJSONArray("timeline")
@@ -142,12 +179,12 @@ object SportScoreClient {
         val incidents = buildList {
             for (i in 0 until incidentsArr.length()) {
                 val inc = incidentsArr.optJSONObject(i) ?: continue
-                val min = inc.optString("minute")
-                    .ifBlank { inc.optString("time") }
-                    .ifBlank { inc.optString("clock") }
+                val min = optNonNullString(inc, "minute")
+                    .ifBlank { optNonNullString(inc, "time") }
+                    .ifBlank { optNonNullString(inc, "clock") }
                     .trim()
-                val sideRaw = inc.optString("team")
-                    .ifBlank { inc.optString("side") }
+                val sideRaw = optNonNullString(inc, "team")
+                    .ifBlank { optNonNullString(inc, "side") }
                     .ifBlank {
                         when {
                             inc.optBoolean("is_home", false) -> "home"
@@ -161,7 +198,7 @@ object SportScoreClient {
                     sideRaw.contains("away") || sideRaw == "2" -> "away"
                     else -> "neutral"
                 }
-                val typeRaw = inc.optString("type").ifBlank { inc.optString("incident_type") }.lowercase(Locale.ROOT)
+                val typeRaw = optNonNullString(inc, "type").ifBlank { optNonNullString(inc, "incident_type") }.lowercase(Locale.ROOT)
                 val type = when {
                     typeRaw.contains("goal") -> "goal"
                     typeRaw.contains("yellow") -> "yellow"
@@ -169,13 +206,13 @@ object SportScoreClient {
                     typeRaw.contains("sub") -> "sub"
                     else -> "info"
                 }
-                val player = inc.optString("player")
+                val player = optNonNullString(inc, "player")
                     .ifBlank { inc.optJSONObject("player")?.optString("name").orEmpty() }
-                    .ifBlank { inc.optString("text") }
+                    .ifBlank { optNonNullString(inc, "text") }
                     .trim()
-                val detail = inc.optString("detail")
-                    .ifBlank { inc.optString("assist") }
-                    .ifBlank { inc.optString("reason") }
+                val detail = optNonNullString(inc, "detail")
+                    .ifBlank { optNonNullString(inc, "assist") }
+                    .ifBlank { optNonNullString(inc, "reason") }
                     .trim()
                 if (player.isNotBlank() || detail.isNotBlank()) {
                     add(SportScoreIncident(min, side, type, player.ifBlank { typeRaw }, detail))
@@ -189,11 +226,21 @@ object SportScoreClient {
         if (statsArr != null) {
             for (i in 0 until statsArr.length()) {
                 val st = statsArr.optJSONObject(i) ?: continue
-                val label = st.optString("name").ifBlank { st.optString("label") }.ifBlank { st.optString("type") }.trim()
-                val hv = st.optString("home").ifBlank { st.optString("home_value") }.trim()
-                val av = st.optString("away").ifBlank { st.optString("away_value") }.trim()
+                val label = optNonNullString(st, "label")
+                    .ifBlank { optNonNullString(st, "name") }
+                    .ifBlank { optNonNullString(st, "type") }
+                    .trim()
+                val suffix = optNonNullString(st, "suffix").trim()
+                val hv = optNonNullString(st, "home").ifBlank { optNonNullString(st, "home_value") }.trim()
+                val av = optNonNullString(st, "away").ifBlank { optNonNullString(st, "away_value") }.trim()
                 if (label.isNotBlank() && (hv.isNotBlank() || av.isNotBlank())) {
-                    stats.add(SportScoreStatRow(label, hv.ifBlank { "0" }, av.ifBlank { "0" }))
+                    stats.add(
+                        SportScoreStatRow(
+                            label = label,
+                            homeValue = "${hv.ifBlank { "0" }}$suffix",
+                            awayValue = "${av.ifBlank { "0" }}$suffix"
+                        )
+                    )
                 }
             }
         } else if (statsObj != null) {
@@ -201,8 +248,8 @@ object SportScoreClient {
             while (keys.hasNext()) {
                 val k = keys.next()
                 val sub = statsObj.optJSONObject(k) ?: continue
-                val hv = sub.optString("home").ifBlank { sub.optString("h") }
-                val av = sub.optString("away").ifBlank { sub.optString("a") }
+                val hv = optNonNullString(sub, "home").ifBlank { optNonNullString(sub, "h") }
+                val av = optNonNullString(sub, "away").ifBlank { optNonNullString(sub, "a") }
                 if (hv.isNotBlank() || av.isNotBlank()) {
                     stats.add(SportScoreStatRow(k.replace('_', ' ').replaceFirstChar { it.uppercase() }, hv, av))
                 }
@@ -211,10 +258,14 @@ object SportScoreClient {
 
         val lineupsObj = obj.optJSONObject("lineups")
         val homeLineup = extractLineupNames(
-            obj.optJSONArray("home_lineup") ?: lineupsObj?.optJSONArray("home")
+            lineupsObj?.optJSONArray("home_xi")
+                ?: lineupsObj?.optJSONArray("home")
+                ?: obj.optJSONArray("home_lineup")
         )
         val awayLineup = extractLineupNames(
-            obj.optJSONArray("away_lineup") ?: lineupsObj?.optJSONArray("away")
+            lineupsObj?.optJSONArray("away_xi")
+                ?: lineupsObj?.optJSONArray("away")
+                ?: obj.optJSONArray("away_lineup")
         )
 
         SportScoreMatchDetail(
@@ -226,33 +277,33 @@ object SportScoreClient {
         )
     }
 
-    suspend fun fetchStandings(sport: String = "football", slug: String = "premier-league"): List<SportScoreStandingRow> =
+    suspend fun fetchStandings(sport: String = "football", slug: String = "english-premier-league"): List<SportScoreStandingRow> =
         withContext(Dispatchers.IO) {
             val s = URLEncoder.encode(sport, "UTF-8")
             val l = URLEncoder.encode(slug, "UTF-8")
-            val root = requestJson("$BASE_URL/standings/?sport=$s&slug=$l&src=winpari")
+            val root = requestJson("$WIDGET_BASE_URL/standings/?sport=$s&slug=$l&src=winpari")
             val arr = extractStandingsArray(root)
             buildList {
                 for (i in 0 until arr.length()) {
                     val row = arr.optJSONObject(i) ?: continue
                     val teamObj = row.optJSONObject("team")
                     val teamName = teamObj?.optString("name")
-                        ?.ifBlank { row.optString("team_name") }
-                        ?: row.optString("team").ifBlank { row.optString("name") }
+                        ?.ifBlank { optNonNullString(row, "team_name") }
+                        ?: optNonNullString(row, "team").ifBlank { optNonNullString(row, "name") }
                     if (teamName.isBlank()) continue
-                    val rank = row.optInt("position", row.optInt("rank", i + 1))
-                    val played = row.optInt("played", row.optInt("matches", row.optInt("games", 0)))
-                    val won = row.optInt("won", row.optInt("wins", 0))
-                    val drawn = row.optInt("drawn", row.optInt("draws", 0))
-                    val lost = row.optInt("lost", row.optInt("losses", 0))
-                    val gf = row.optInt("goals_for", row.optInt("gf", 0))
-                    val ga = row.optInt("goals_against", row.optInt("ga", 0))
-                    val gd = if (row.has("goal_diff") || row.has("gd")) {
-                        row.optInt("goal_diff", row.optInt("gd", gf - ga))
+                    val rank = optIntAny(row, "pos", "position", "rank", default = i + 1)
+                    val played = optIntAny(row, "p", "played", "matches", "games", default = 0)
+                    val won = optIntAny(row, "w", "won", "wins", default = 0)
+                    val drawn = optIntAny(row, "d", "drawn", "draws", default = 0)
+                    val lost = optIntAny(row, "l", "lost", "losses", default = 0)
+                    val gf = optIntAny(row, "gf", "goals_for", default = 0)
+                    val ga = optIntAny(row, "ga", "goals_against", default = 0)
+                    val gd = if (row.has("gd") || row.has("goal_diff")) {
+                        optIntAny(row, "gd", "goal_diff", default = gf - ga)
                     } else {
                         gf - ga
                     }
-                    val pts = row.optInt("points", row.optInt("pts", won * 3 + drawn))
+                    val pts = optIntAny(row, "pts", "points", default = won * 3 + drawn)
                     add(
                         SportScoreStandingRow(
                             rank = rank,
@@ -271,63 +322,78 @@ object SportScoreClient {
             }.sortedBy { it.rank }
         }
 
-    suspend fun fetchTopScorers(sport: String = "football", slug: String = "premier-league"): List<SportScoreTopScorer> =
+    suspend fun fetchTopScorers(sport: String = "football", slug: String = "english-premier-league"): List<SportScoreTopScorer> =
         withContext(Dispatchers.IO) {
             val s = URLEncoder.encode(sport, "UTF-8")
             val l = URLEncoder.encode(slug, "UTF-8")
-            val root = requestJson("$BASE_URL/topscorers/?sport=$s&slug=$l&src=winpari")
-            val arr = extractArray(root, listOf("topscorers", "scorers", "players", "leaders", "data"))
+            val root = requestJson("$WIDGET_BASE_URL/topscorers/?sport=$s&slug=$l&src=winpari")
+            val arr = extractArray(root, listOf("scorers", "topscorers", "players", "leaders", "data"))
             buildList {
                 for (i in 0 until arr.length()) {
                     val row = arr.optJSONObject(i) ?: continue
                     val playerObj = row.optJSONObject("player")
                     val playerName = playerObj?.optString("name")
-                        ?.ifBlank { row.optString("player_name") }
-                        ?: row.optString("player").ifBlank { row.optString("name") }
+                        ?.ifBlank { optNonNullString(row, "player_name") }
+                        ?: optNonNullString(row, "player").ifBlank { optNonNullString(row, "name") }
                     if (playerName.isBlank()) continue
                     val teamObj = row.optJSONObject("team")
                     val teamName = teamObj?.optString("name")
-                        ?.ifBlank { row.optString("team_name") }
-                        ?: row.optString("team")
+                        ?.ifBlank { optNonNullString(row, "team_name") }
+                        ?: optNonNullString(row, "team")
                     add(
                         SportScoreTopScorer(
-                            rank = row.optInt("rank", i + 1),
+                            rank = optIntAny(row, "rank", default = i + 1),
                             playerName = playerName.trim(),
                             teamName = teamName.trim(),
-                            goals = row.optInt("goals", row.optInt("points", row.optInt("value", 0))),
-                            assists = row.optInt("assists", 0)
+                            goals = optIntAny(row, "goals", "points", "value", default = 0),
+                            assists = optIntAny(row, "assists", default = 0)
                         )
                     )
                 }
             }
         }
 
-    private fun parseMatch(obj: JSONObject, sport: String): SportScoreMatch? {
+    internal fun parseMatch(obj: JSONObject, sport: String): SportScoreMatch? {
         val homeObj = obj.optJSONObject("home")
         val awayObj = obj.optJSONObject("away")
         val homeName = (homeObj?.optString("name")
-            ?: obj.optString("home_team")
-            .ifBlank { obj.optString("home") })
+            ?: optNonNullString(obj, "home_team").ifBlank { optNonNullString(obj, "home") })
             .trim()
         val awayName = (awayObj?.optString("name")
-            ?: obj.optString("away_team")
-            .ifBlank { obj.optString("away") })
+            ?: optNonNullString(obj, "away_team").ifBlank { optNonNullString(obj, "away") })
             .trim()
         if (homeName.isBlank() || awayName.isBlank()) return null
 
-        val id = obj.optString("id").ifBlank { obj.optString("match_id") }.ifBlank { "$homeName-$awayName" }.trim()
-        val slug = obj.optString("slug").trim()
+        val url = optNonNullString(obj, "url")
+        val urlSegments = url.split('/').filter { it.isNotBlank() }
+        var urlSlug = ""
+        var urlId = ""
+        val matchSegIdx = urlSegments.indexOf("match")
+        if (matchSegIdx >= 0) {
+            if (matchSegIdx + 1 < urlSegments.size) urlSlug = urlSegments[matchSegIdx + 1]
+            if (matchSegIdx + 2 < urlSegments.size) urlId = urlSegments[matchSegIdx + 2]
+        }
+
+        val id = optNonNullString(obj, "id")
+            .ifBlank { optNonNullString(obj, "match_id") }
+            .ifBlank { urlId }
+            .trim()
+        val slug = optNonNullString(obj, "slug")
+            .ifBlank { urlSlug }
+            .trim()
+
         val compObj = obj.optJSONObject("competition") ?: obj.optJSONObject("league")
-        val compName = (compObj?.optString("name") ?: obj.optString("competition").ifBlank { obj.optString("league") })
+        val compName = (compObj?.optString("name")
+            ?: optNonNullString(obj, "competition").ifBlank { optNonNullString(obj, "league") })
             .ifBlank { "International" }
             .trim()
         val compCountry = (compObj?.optString("category")
             ?: compObj?.optString("country")
-            ?: obj.optString("country"))
+            ?: optNonNullString(obj, "country"))
             .trim()
-        val compSlug = (compObj?.optString("slug") ?: obj.optString("competition_slug")).trim()
+        val compSlug = (compObj?.optString("slug") ?: optNonNullString(obj, "competition_slug")).trim()
 
-        val rawStatus = obj.optString("status").trim().lowercase(Locale.ROOT)
+        val rawStatus = optNonNullString(obj, "status").trim().lowercase(Locale.ROOT)
         val status = when {
             rawStatus in setOf("inprogress", "live", "1h", "2h", "ht", "playing") -> "inprogress"
             rawStatus in setOf("finished", "ft", "ended", "aet", "ap") -> "finished"
@@ -337,14 +403,23 @@ object SportScoreClient {
 
         val homeScore = parseNullableScore(obj, "home_score") ?: parseNullableScore(obj.optJSONObject("scores"), "home")
         val awayScore = parseNullableScore(obj, "away_score") ?: parseNullableScore(obj.optJSONObject("scores"), "away")
-        val timer = obj.optString("timer")
-            .ifBlank { obj.optString("live_time") }
-            .ifBlank { obj.optString("minute") }
+
+        val liveMin = optNonNullString(obj, "live_minute")
+            .ifBlank { optNonNullString(obj, "timer") }
+            .ifBlank { optNonNullString(obj, "live_time") }
+            .ifBlank { optNonNullString(obj, "minute") }
             .trim()
-            .ifBlank { null }
-        val kickoff = obj.optString("time")
-            .ifBlank { obj.optString("kickoff") }
-            .ifBlank { obj.optString("start_time") }
+        val statusText = optNonNullString(obj, "status_text").trim()
+        val timer = when {
+            liveMin.isNotBlank() && liveMin.all { it.isDigit() } -> "${liveMin}'"
+            liveMin.isNotBlank() -> liveMin
+            status == "inprogress" && statusText.isNotBlank() -> statusText
+            else -> null
+        }
+
+        val kickoff = optNonNullString(obj, "time")
+            .ifBlank { optNonNullString(obj, "kickoff") }
+            .ifBlank { optNonNullString(obj, "start_time") }
             .trim()
 
         return SportScoreMatch(
@@ -364,15 +439,31 @@ object SportScoreClient {
         )
     }
 
+    private fun emptyFallbackMatch(sport: String, id: String, slug: String) = SportScoreMatch(
+        id = id,
+        slug = slug,
+        sport = sport,
+        homeName = "Home",
+        awayName = "Away",
+        homeScore = null,
+        awayScore = null,
+        status = "notstarted",
+        timer = null,
+        competitionName = "SportScore",
+        competitionCountry = "",
+        competitionSlug = "",
+        kickoffIso = ""
+    )
+
     private fun extractLineupNames(arr: JSONArray?): List<String> {
         if (arr == null) return emptyList()
         return buildList {
             for (i in 0 until arr.length()) {
                 val item = arr.opt(i)
                 val name = when (item) {
-                    is JSONObject -> item.optString("name")
+                    is JSONObject -> optNonNullString(item, "name")
                         .ifBlank { item.optJSONObject("player")?.optString("name").orEmpty() }
-                        .ifBlank { item.optString("player") }
+                        .ifBlank { optNonNullString(item, "player") }
                     is String -> item
                     else -> ""
                 }.trim()
@@ -381,9 +472,15 @@ object SportScoreClient {
         }
     }
 
-    private fun extractStandingsArray(root: Any): JSONArray {
+    internal fun extractStandingsArray(root: Any): JSONArray {
         if (root is JSONArray) return root
         if (root is JSONObject) {
+            val tables = root.optJSONArray("tables")
+            if (tables != null && tables.length() > 0) {
+                val t0 = tables.optJSONObject(0)
+                val rows = t0?.optJSONArray("rows") ?: t0?.optJSONArray("standings")
+                if (rows != null) return rows
+            }
             val direct = root.optJSONArray("standings")
                 ?: root.optJSONArray("table")
                 ?: root.optJSONArray("rows")
@@ -416,12 +513,33 @@ object SportScoreClient {
         if (obj == null || !obj.has(key) || obj.isNull(key)) return null
         val raw = obj.optString(key).trim()
         if (raw.isBlank() || raw.equals("null", ignoreCase = true)) return null
-        return raw.toIntOrNull() ?: obj.optInt(key)
+        return raw.toIntOrNull()
+            ?: Regex("^(\\d+)").find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
+    private fun optNonNullString(obj: JSONObject, key: String): String {
+        if (!obj.has(key) || obj.isNull(key)) return ""
+        val value = obj.optString(key).trim()
+        return if (value.equals("null", ignoreCase = true)) "" else value
+    }
+
+    private fun optIntAny(obj: JSONObject, vararg keys: String, default: Int): Int {
+        for (k in keys) {
+            if (obj.has(k) && !obj.isNull(k)) {
+                val raw = obj.opt(k)
+                when (raw) {
+                    is Number -> return raw.toInt()
+                    is String -> raw.trim().toIntOrNull()?.let { return it }
+                }
+            }
+        }
+        return default
     }
 
     private fun requestJson(urlStr: String): Any {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
+            instanceFollowRedirects = true
             connectTimeout = 12_000
             readTimeout = 15_000
             setRequestProperty("Accept", "application/json")
@@ -430,12 +548,8 @@ object SportScoreClient {
         }
         try {
             val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
-            val decoded = if (conn.contentEncoding?.contains("gzip", ignoreCase = true) == true) {
-                GZIPInputStream(stream)
-            } else {
-                stream
-            }
+            val rawStream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val decoded = wrapGzipIfNeeded(rawStream, conn.contentEncoding)
             val body = BufferedReader(InputStreamReader(decoded, Charsets.UTF_8)).use { it.readText() }
             if (code !in 200..299) {
                 val msg = runCatching { JSONObject(body).optString("error").ifBlank { JSONObject(body).optString("message") } }.getOrNull()
@@ -446,5 +560,14 @@ object SportScoreClient {
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun wrapGzipIfNeeded(input: InputStream, contentEncoding: String?): InputStream {
+        val pb = PushbackInputStream(input, 2)
+        val sig = ByteArray(2)
+        val read = pb.read(sig)
+        if (read > 0) pb.unread(sig, 0, read)
+        val hasGzipMagic = read == 2 && sig[0] == 0x1f.toByte() && sig[1] == 0x8b.toByte()
+        return if (hasGzipMagic) GZIPInputStream(pb) else pb
     }
 }
