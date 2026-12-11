@@ -378,10 +378,36 @@ object MarketViewHelper {
     fun marketGroup(name: String): String {
         val lower = name.lowercase(Locale.ROOT)
         return when {
-            Regex("half|halftime|ht/|1st|2nd|kipindi").containsMatchIn(lower) -> "Vipindi"
-            Regex("goal|total|over|under|btts|score|mabao").containsMatchIn(lower) -> "Mabao"
-            Regex("handicap|asian").containsMatchIn(lower) -> "Handicap"
+            Regex("half|halftime|ht/|1st|2nd|quarter|period|kipindi").containsMatchIn(lower) -> "Vipindi"
+            Regex("goal|total|over|under|btts|score|mabao|points").containsMatchIn(lower) -> "Mabao / Totals"
+            Regex("handicap|asian|spread").containsMatchIn(lower) -> "Handicap / Spread"
             else -> "Matokeo"
+        }
+    }
+
+    fun matchesPreferredMarket(marketName: String, preferred: String): Boolean {
+        if (preferred.isBlank() || preferred.equals("All", ignoreCase = true) || preferred.equals("Yote", ignoreCase = true)) {
+            return false
+        }
+        val m = marketName.lowercase(Locale.ROOT)
+        val p = preferred.lowercase(Locale.ROOT)
+        if (m == p) return true
+        return when {
+            p == "1x2" || p == "1x2 / ml" || p == "moneyline" ->
+                m == "1x2" || m == "moneyline" || m.contains("match result") || m.contains("full time result") || m.contains("match winner")
+            p == "over/under" || p == "totals" ->
+                m.contains("over/under") || m.contains("total") || m.contains("goals")
+            p == "dc" || p == "double chance" ->
+                m.contains("double chance")
+            p == "btts" || p.contains("both teams") ->
+                m.contains("both teams") || m == "btts"
+            p.contains("spread") || p.contains("handicap") ->
+                m.contains("spread") || m.contains("handicap")
+            p.contains("1st half") ->
+                m.contains("1st half") || m.contains("half time") || m.contains("1h")
+            p == "dnb" || p.contains("draw no bet") ->
+                m.contains("draw no bet")
+            else -> m.contains(p)
         }
     }
 
@@ -392,7 +418,7 @@ object MarketViewHelper {
     ): List<Market> {
         val supplied = suppliedMarkets(markets)
         return supplied.sortedWith(
-            compareByDescending<Market> { it.name == preferred }
+            compareByDescending<Market> { matchesPreferredMarket(it.name, preferred) }
                 .thenByDescending { if (boosted) Regex("1UP|2UP", RegexOption.IGNORE_CASE).containsMatchIn(it.name) else false }
                 .thenBy { it.sort }
         ).take(3)
@@ -423,7 +449,7 @@ object MatchFilterHelper {
     ): List<MatchRow> {
         return rows.filter {
             it.status == status &&
-                it.league.sport.slug == sport &&
+                (sport.isBlank() || sport == "all" || it.league.sport.slug == sport) &&
                 (leagueId == null || it.league.id == leagueId)
         }
     }

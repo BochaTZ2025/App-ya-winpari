@@ -29,7 +29,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -49,6 +52,7 @@ import com.example.domain.SlotSpinResult
 import com.example.domain.TimeFormatter
 import com.example.domain.WalletInfo
 import com.example.domain.WheelSpinResult
+import com.example.ui.components.CrashGameWebView
 import com.example.ui.theme.LocalWinPariColors
 import java.util.Locale
 
@@ -102,92 +106,160 @@ fun CasinoPlayScreen(
             .toList()
     }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().background(ext.aviatorBg),
-        contentPadding = PaddingValues(bottom = 84.dp)
+    var jetxArcadeMode by remember(gameId) { mutableStateOf(gameId == "cg-jetx") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (gameId == "cg-jetx" && jetxArcadeMode) Color(0xFF070B19) else ext.aviatorBg)
     ) {
-        item {
-            Surface(
-                color = ext.aviatorPanel,
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.06f)),
-                modifier = Modifier.fillMaxWidth()
+        Surface(
+            color = ext.aviatorPanel,
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.06f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        IconButton(onClick = onBack, modifier = Modifier.size(40.dp).testTag("casino_play_back")) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
-                        }
-                        Column {
-                            Text(gameTitle, color = Color.White, fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Box(modifier = Modifier.size(6.dp).background(ext.aviatorGreen, CircleShape))
-                                Text(
-                                    text = "${gameKind.uppercase(Locale.ROOT)} · $rtpLabel",
-                                    color = ext.gold,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(40.dp).testTag("casino_play_back")) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
                     }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Surface(
-                            color = if (soundEnabled) ext.gold.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.08f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(
-                                1.dp,
-                                if (soundEnabled) ext.gold.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.16f)
-                            ),
-                            modifier = Modifier
-                                .clickable { onToggleSound(!soundEnabled) }
-                                .testTag("casino_play_sound_toggle")
-                        ) {
-                            Icon(
-                                imageVector = if (soundEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                                contentDescription = if (soundEnabled) "Mute casino sound" else "Unmute casino sound",
-                                tint = if (soundEnabled) ext.gold else ext.aviatorMuted,
-                                modifier = Modifier.padding(7.dp).size(18.dp)
+                    Column {
+                        Text(gameTitle, color = Color.White, fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(modifier = Modifier.size(6.dp).background(ext.aviatorGreen, CircleShape))
+                            Text(
+                                text = "${gameKind.uppercase(Locale.ROOT)} · $rtpLabel",
+                                color = ext.gold,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
                             )
                         }
-                        Surface(
-                            color = Color(0xFF0C111E),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, ext.gold.copy(alpha = 0.45f)),
-                            modifier = Modifier.clickable { onNavigate("${com.example.ui.components.Routes.WALLET}?tab=deposit") }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        color = if (soundEnabled) ext.gold.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.08f),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            1.dp,
+                            if (soundEnabled) ext.gold.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.16f)
+                        ),
+                        modifier = Modifier
+                            .clickable { onToggleSound(!soundEnabled) }
+                            .testTag("casino_play_sound_toggle")
+                    ) {
+                        Icon(
+                            imageVector = if (soundEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                            contentDescription = if (soundEnabled) "Mute casino sound" else "Unmute casino sound",
+                            tint = if (soundEnabled) ext.gold else ext.aviatorMuted,
+                            modifier = Modifier.padding(7.dp).size(18.dp)
+                        )
+                    }
+                    Surface(
+                        color = Color(0xFF0C111E),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, ext.gold.copy(alpha = 0.45f)),
+                        modifier = Modifier.clickable { onNavigate("${com.example.ui.components.Routes.WALLET}?tab=deposit") }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Icon(Icons.Filled.AccountBalanceWallet, contentDescription = null, tint = ext.gold, modifier = Modifier.size(14.dp))
-                                Text(
-                                    text = wallet?.let { MoneyFormatter.money(it.balance, it.currency) } ?: "Guest",
-                                    color = ext.aviatorGreen,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.ExtraBold
-                                )
-                            }
+                            Icon(Icons.Filled.AccountBalanceWallet, contentDescription = null, tint = ext.gold, modifier = Modifier.size(14.dp))
+                            Text(
+                                text = wallet?.let { MoneyFormatter.money(it.balance, it.currency) } ?: "Guest",
+                                color = ext.aviatorGreen,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.ExtraBold
+                            )
                         }
                     }
                 }
             }
         }
 
-        item {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+        if (gameId == "cg-jetx") {
+            Surface(
+                color = Color(0xFF0A1022),
+                border = BorderStroke(1.dp, Color(0xFF06B6D4).copy(alpha = 0.18f)),
+                modifier = Modifier.fillMaxWidth()
             ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = Color(0xFF10172D),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+                    ) {
+                        Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf(true to "HTML5 Arcade", false to "WinPari Live").forEach { (isArcade, label) ->
+                                val selected = jetxArcadeMode == isArcade
+                                Surface(
+                                    color = if (selected) Color(0xFF06B6D4) else Color.Transparent,
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier
+                                        .clickable { jetxArcadeMode = isArcade }
+                                        .testTag(if (isArcade) "jetx_mode_arcade" else "jetx_mode_live")
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (selected) Color(0xFF040814) else ext.aviatorMuted,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (jetxArcadeMode) "3-Bet · Galaxy Jackpot" else "Live Wallet · TZS",
+                        color = Color(0xFF94A3B8),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        if (gameId == "cg-jetx" && jetxArcadeMode) {
+            CrashGameWebView(
+                assetFileName = "jetx.html",
+                backgroundColorHex = "#070b19",
+                soundEnabled = soundEnabled,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                testTag = "jetx_html5_webview"
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(ext.aviatorBg),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                item {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
                 when (gameKind) {
                     "blackjack" -> CasinoBlackjackPanel(
                         session = session,
@@ -284,6 +356,8 @@ fun CasinoPlayScreen(
                     filterGameId = gameId,
                     darkSurface = true
                 )
+                    }
+                }
             }
         }
     }

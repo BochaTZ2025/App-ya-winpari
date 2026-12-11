@@ -462,10 +462,14 @@ fun LiveCasinoPlayersSection(
                 Surface(
                     color = if (showAiPlayers) ext.aviatorCyan.copy(alpha = 0.2f) else if (darkSurface) ext.aviatorControl else MaterialTheme.colorScheme.surfaceVariant,
                     shape = RoundedCornerShape(50),
-                    modifier = Modifier.clickable { showAiPlayers = !showAiPlayers }.testTag("live_players_ai_toggle")
+                    modifier = Modifier.clickable { showAiPlayers = !showAiPlayers }.testTag("live_players_feed_toggle")
                 ) {
                     Text(
-                        text = if (showAiPlayers) "AI ON" else "AI OFF",
+                        text = if (showAiPlayers) {
+                            if (sw) "Wachezaji Wote" else "All Players"
+                        } else {
+                            if (sw) "Dau Zangu" else "My Feed"
+                        },
                         color = if (showAiPlayers) ext.aviatorCyan else textMuted,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.ExtraBold,
@@ -540,11 +544,6 @@ fun LiveCasinoPlayersSection(
                             Column(modifier = Modifier.weight(1.2f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                     Text(row.maskedPlayer, color = textMain, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                                    if (row.isAiSample) {
-                                        Surface(color = ext.aviatorCyan.copy(alpha = 0.18f), shape = RoundedCornerShape(4.dp)) {
-                                            Text("AI", color = ext.aviatorCyan, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.ExtraBold, modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
-                                        }
-                                    }
                                 }
                                 Text(
                                     text = if (row.isAiSample) row.outcomeSummary else TimeFormatter.statementDate(row.createdAt),

@@ -29,7 +29,8 @@ data class SportScoreMatch(
     val competitionName: String,
     val competitionCountry: String,
     val competitionSlug: String,
-    val kickoffIso: String
+    val kickoffIso: String,
+    val statusText: String = ""
 ) {
     val uniqueKey: String
         get() = id.ifBlank { slug }.ifBlank { "$homeName-$awayName" }
@@ -435,7 +436,8 @@ object SportScoreClient {
             competitionName = compName,
             competitionCountry = compCountry,
             competitionSlug = compSlug,
-            kickoffIso = kickoff
+            kickoffIso = kickoff,
+            statusText = statusText
         )
     }
 

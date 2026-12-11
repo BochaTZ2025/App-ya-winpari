@@ -95,6 +95,7 @@ import com.example.domain.MoneyFormatter
 import com.example.domain.SiteSettings
 import com.example.domain.WalletInfo
 import com.example.ui.audio.CasinoSoundEngine
+import com.example.ui.components.CrashGameWebView
 import com.example.ui.components.Routes
 import com.example.ui.theme.LocalWinPariColors
 import kotlinx.coroutines.delay
@@ -158,6 +159,7 @@ fun AviatorScreen(
     var historyError by remember { mutableStateOf(false) }
     var historyFilter by remember { mutableStateOf("all") } // "all" | "cashed" | "crashed"
     var verifyRound by remember { mutableStateOf<AviatorRound?>(null) }
+    var arcadeMode by remember { mutableStateOf(true) }
 
     val minStake = settings.minStake
     val maxStake = settings.maxStake
@@ -435,114 +437,178 @@ fun AviatorScreen(
     val locked = phase == AviatorPhase.FLYING || busy || recovering || session == null
     val ready = session != null && !recovering && wallet != null
 
-    LazyColumn(
+    Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(ext.aviatorBg),
-        contentPadding = PaddingValues(bottom = 84.dp)
+            .background(ext.aviatorBg)
     ) {
         // Luxury Aviator Header Bar
-        item {
-            Surface(
-                color = ext.aviatorPanel,
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.06f)),
-                modifier = Modifier.fillMaxWidth()
+        Surface(
+            color = ext.aviatorPanel,
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.06f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        IconButton(
-                            onClick = onBackToCasino,
-                            modifier = Modifier.size(40.dp).testTag("aviator_back_btn")
-                        ) {
-                            Icon(
-                                Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = "Rudi Kasino",
-                                tint = Color.White
-                            )
-                        }
-                        Text(
-                            text = "Aviator",
-                            color = ext.aviatorRed,
-                            fontSize = 26.sp,
-                            fontWeight = FontWeight.Black,
-                            fontStyle = FontStyle.Italic
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(
+                        onClick = onBackToCasino,
+                        modifier = Modifier.size(40.dp).testTag("aviator_back_btn")
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Rudi Kasino",
+                            tint = Color.White
                         )
-                        Surface(
-                            color = ext.aviatorGreen.copy(alpha = 0.16f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, ext.aviatorGreen.copy(alpha = 0.5f))
+                    }
+                    Text(
+                        text = "Aviator",
+                        color = ext.aviatorRed,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Black,
+                        fontStyle = FontStyle.Italic
+                    )
+                    Surface(
+                        color = ext.aviatorGreen.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, ext.aviatorGreen.copy(alpha = 0.5f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(ext.aviatorGreen))
-                                Text("LIVE", color = ext.aviatorGreen, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold)
-                            }
+                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(ext.aviatorGreen))
+                            Text("LIVE", color = ext.aviatorGreen, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold)
                         }
                     }
+                }
 
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        color = if (soundEnabled) ext.gold.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.08f),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            1.dp,
+                            if (soundEnabled) ext.gold.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.16f)
+                        ),
+                        modifier = Modifier
+                            .clickable { onToggleSound(!soundEnabled) }
+                            .testTag("aviator_sound_toggle")
                     ) {
-                        Surface(
-                            color = if (soundEnabled) ext.gold.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.08f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(
-                                1.dp,
-                                if (soundEnabled) ext.gold.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.16f)
-                            ),
-                            modifier = Modifier
-                                .clickable { onToggleSound(!soundEnabled) }
-                                .testTag("aviator_sound_toggle")
+                        Icon(
+                            imageVector = if (soundEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                            contentDescription = if (soundEnabled) "Zima sauti" else "Washa sauti",
+                            tint = if (soundEnabled) ext.gold else ext.aviatorMuted,
+                            modifier = Modifier.padding(7.dp).size(18.dp)
+                        )
+                    }
+
+                    Surface(
+                        color = Color(0xFF0C111E),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(1.dp, ext.gold.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .clickable { onNavigate("${Routes.WALLET}?tab=deposit") }
+                            .testTag("aviator_wallet_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
-                                imageVector = if (soundEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                                contentDescription = if (soundEnabled) "Zima sauti" else "Washa sauti",
-                                tint = if (soundEnabled) ext.gold else ext.aviatorMuted,
-                                modifier = Modifier.padding(7.dp).size(18.dp)
+                                Icons.Filled.AccountBalanceWallet,
+                                contentDescription = "Fungua pochi",
+                                tint = ext.gold,
+                                modifier = Modifier.size(16.dp)
                             )
-                        }
-
-                        Surface(
-                            color = Color(0xFF0C111E),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, ext.gold.copy(alpha = 0.45f)),
-                            modifier = Modifier
-                                .clickable { onNavigate("${Routes.WALLET}?tab=deposit") }
-                                .testTag("aviator_wallet_pill")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    Icons.Filled.AccountBalanceWallet,
-                                    contentDescription = "Fungua pochi",
-                                    tint = ext.gold,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Text(
-                                    text = if (session == null) "Guest" else MoneyFormatter.money(balance, currency),
-                                    color = ext.aviatorGreen,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.ExtraBold
-                                )
-                            }
+                            Text(
+                                text = if (session == null) "Guest" else MoneyFormatter.money(balance, currency),
+                                color = ext.aviatorGreen,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.ExtraBold
+                            )
                         }
                     }
                 }
             }
         }
+
+        // Mode Switcher Bar: HTML5 Arcade (Canvas + Web Audio) vs WinPari Live (Server Wallet)
+        Surface(
+            color = Color(0xFF0E131F),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.05f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = Color(0xFF141923),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
+                ) {
+                    Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(true to "HTML5 Arcade", false to "WinPari Live").forEach { (isArcade, label) ->
+                            val selected = arcadeMode == isArcade
+                            Surface(
+                                color = if (selected) ext.aviatorRed else Color.Transparent,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .clickable { arcadeMode = isArcade }
+                                    .testTag(if (isArcade) "aviator_mode_arcade" else "aviator_mode_live")
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) Color.White else ext.aviatorMuted,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                Text(
+                    text = if (arcadeMode) "SHA-256 · 60fps" else "Live Wallet · TZS",
+                    color = ext.aviatorMuted,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        if (arcadeMode) {
+            CrashGameWebView(
+                assetFileName = "aviator.html",
+                backgroundColorHex = "#0b0e14",
+                soundEnabled = soundEnabled,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                testTag = "aviator_html5_webview"
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(ext.aviatorBg),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
 
         // Color-Coded Past Multipliers Pill Bar
         item {
@@ -990,7 +1056,7 @@ fun AviatorScreen(
             }
         }
 
-        // Real + AI Sample Active Players Feed on Aviator
+        // Real + Sample Active Players Feed on Aviator
         item {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
                 LiveCasinoPlayersSection(

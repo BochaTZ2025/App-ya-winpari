@@ -53,6 +53,7 @@ private data class EventAccumulator(
     val homeScore: Int?,
     val awayScore: Int?,
     val minute: Int?,
+    val providerStatus: String?,
     val markets: MutableList<JSONObject> = mutableListOf()
 )
 
@@ -61,8 +62,9 @@ object FanlineWireClient {
     private const val API_BASE_URL = "https://api.fanlinewire.com"
     private const val PLACEHOLDER_KEY = "FANLINEWIRE_API_KEY_PLACEHOLDER"
 
-    suspend fun fetchSportsMarkets(): FanlineSyncPayload = withContext(Dispatchers.IO) {
-        val apiKey = BuildConfig.FANLINEWIRE_API_KEY.trim()
+    suspend fun fetchSportsMarkets(apiKeyOverride: String? = null): FanlineSyncPayload = withContext(Dispatchers.IO) {
+        val override = apiKeyOverride?.trim().orEmpty()
+        val apiKey = if (override.isNotEmpty()) override else BuildConfig.FANLINEWIRE_API_KEY.trim()
         val hasValidKey = apiKey.isNotEmpty() && apiKey != PLACEHOLDER_KEY
 
         var usedKey = false
@@ -98,7 +100,6 @@ object FanlineWireClient {
         val eventsById = linkedMapOf<String, EventAccumulator>()
 
         if (root is JSONObject) {
-            // 1) Ingest explicit events list if present (/v1/{state}/events)
             val eventsArr = root.optJSONArray("events")
             if (eventsArr != null) {
                 for (i in 0 until eventsArr.length()) {
@@ -113,13 +114,12 @@ object FanlineWireClient {
                     val (home, away) = extractTeams(ev, fixture)
                     if (home.isBlank() || away.isBlank()) continue
                     val key = rawId.ifBlank { "${slugify(home)}-vs-${slugify(away)}" }
-                    val league = ev.optString("league")
-                        .ifBlank { ev.optString("competition") }
-                        .ifBlank { ev.optString("sport") }
-                        .ifBlank { "FanDuel Sportsbook" }
-                        .trim()
-                    val sportRaw = ev.optString("sport").ifBlank { league }
+                    val sportRaw = ev.optString("sport").ifBlank { ev.optString("league") }
                     val sport = mapSport(sportRaw)
+                    val league = resolveLeagueName(
+                        rawLeague = ev.optString("league").ifBlank { ev.optString("competition") },
+                        sport = sport
+                    )
                     val inPlay = ev.optBoolean("inplay", false) || ev.optBoolean("in_play", false) || ev.optBoolean("live", false)
                     val kickoff = parseInstantSafe(
                         ev.optString("start_time")
@@ -138,12 +138,12 @@ object FanlineWireClient {
                         inPlay = inPlay,
                         homeScore = optNullableInt(ev, "home_score"),
                         awayScore = optNullableInt(ev, "away_score"),
-                        minute = optNullableInt(ev, "minute")
+                        minute = parseMinuteSafe(ev),
+                        providerStatus = ev.optString("status_text").ifBlank { ev.optString("period") }.ifBlank { null }
                     )
                 }
             }
 
-            // 2) Ingest fixtures / markets array (/odds.json uses "fixtures", /v1/* uses "markets"/"board")
             val marketsArr = root.optJSONArray("fixtures")
                 ?: root.optJSONArray("markets")
                 ?: root.optJSONArray("ticks")
@@ -160,8 +160,6 @@ object FanlineWireClient {
         val leaguesMap = linkedMapOf<String, LeagueEntity>()
         val matchEntities = mutableListOf<MatchEntity>()
         val oddLookups = mutableListOf<OddLookupEntity>()
-        var liveCount = 0
-        var upcomingCount = 0
 
         eventsById.values.forEach { acc ->
             if (!acc.inPlay && acc.kickoff.isBefore(now.minus(5, ChronoUnit.MINUTES))) {
@@ -176,7 +174,7 @@ object FanlineWireClient {
                 LeagueEntity(
                     id = leagueId,
                     name = acc.leagueName,
-                    country = inferLeagueRegion(acc.leagueName),
+                    country = inferLeagueRegion(acc.leagueName, acc.sport.sportSlug),
                     sportId = acc.sport.sportId,
                     sportName = acc.sport.sportName,
                     sportSlug = acc.sport.sportSlug,
@@ -186,13 +184,24 @@ object FanlineWireClient {
             }
 
             val status = if (acc.inPlay) "live" else "upcoming"
-            if (status == "live") liveCount++ else upcomingCount++
-
             val effectiveKickoff = if (acc.inPlay && acc.kickoff.isBefore(now.minus(165, ChronoUnit.MINUTES))) {
                 now.minus(35, ChronoUnit.MINUTES)
             } else {
                 acc.kickoff
             }
+
+            val elapsedFallback = if (acc.inPlay && acc.minute == null && acc.sport.sportSlug == "football") {
+                val mins = ChronoUnit.MINUTES.between(acc.kickoff, now).toInt()
+                if (mins in 1..105) mins.coerceAtMost(90) else null
+            } else null
+
+            val resolvedMin = if (acc.inPlay) (acc.minute ?: elapsedFallback) else null
+            val pStatus = if (acc.inPlay) {
+                acc.providerStatus ?: when {
+                    resolvedMin != null && acc.sport.sportSlug == "football" -> if (resolvedMin <= 45) "1H" else "2H"
+                    else -> "LIVE"
+                }
+            } else null
 
             matchEntities.add(
                 MatchEntity(
@@ -203,8 +212,8 @@ object FanlineWireClient {
                     published = true,
                     homeScore = if (acc.inPlay) (acc.homeScore ?: 0) else acc.homeScore,
                     awayScore = if (acc.inPlay) (acc.awayScore ?: 0) else acc.awayScore,
-                    minute = if (acc.inPlay) acc.minute else null,
-                    providerStatus = if (acc.inPlay) "LIVE" else null,
+                    minute = resolvedMin,
+                    providerStatus = pStatus,
                     leagueId = leagueEntity.id,
                     leagueName = leagueEntity.name,
                     leagueCountry = leagueEntity.country,
@@ -220,14 +229,27 @@ object FanlineWireClient {
                     statsJson = null
                 )
             )
+        }
 
-            val matchLabel = "${acc.home} vs ${acc.away}"
-            markets.forEach { mk ->
+        val sortedMatches = matchEntities
+            .sortedWith(
+                compareByDescending<MatchEntity> { it.status == "live" }
+                    .thenByDescending { it.featured }
+                    .thenBy { it.kickoffAt }
+            )
+            .take(220)
+
+        val liveCount = sortedMatches.count { it.status == "live" }
+        val upcomingCount = sortedMatches.count { it.status == "upcoming" }
+
+        sortedMatches.forEach { entity ->
+            val matchLabel = "${entity.homeTeamName} vs ${entity.awayTeamName}"
+            WinPariDatabaseSeeder.parseMarkets(entity.marketsJson).forEach { mk ->
                 mk.odds.forEach { od ->
                     oddLookups.add(
                         OddLookupEntity(
                             oddId = od.id,
-                            matchId = matchId,
+                            matchId = entity.id,
                             matchLabel = matchLabel,
                             marketName = mk.name,
                             label = od.label,
@@ -242,7 +264,7 @@ object FanlineWireClient {
 
         return FanlineSyncPayload(
             leagues = leaguesMap.values.toList(),
-            matches = matchEntities.take(150),
+            matches = sortedMatches,
             oddLookups = oddLookups,
             liveCount = liveCount,
             upcomingCount = upcomingCount,
@@ -262,7 +284,6 @@ object FanlineWireClient {
                 continue
             }
 
-            // Some payloads nest markets inside an event object
             val nestedMarkets = mk.optJSONArray("markets")
             val hasDirectSelections = mk.has("prices") || mk.has("selections") || mk.has("runners") || mk.has("outcomes")
             if (nestedMarkets != null && !hasDirectSelections) {
@@ -271,12 +292,11 @@ object FanlineWireClient {
                 val (home, away) = extractTeams(mk, fixture)
                 if (home.isBlank() || away.isBlank()) continue
                 val key = eventId.ifBlank { "${slugify(home)}-vs-${slugify(away)}" }
-                val league = mk.optString("league")
-                    .ifBlank { mk.optString("competition") }
-                    .ifBlank { mk.optString("sport") }
-                    .ifBlank { "FanDuel Sportsbook" }
-                    .trim()
-                val sport = mapSport(mk.optString("sport").ifBlank { league })
+                val sport = mapSport(mk.optString("sport").ifBlank { mk.optString("league") })
+                val league = resolveLeagueName(
+                    rawLeague = mk.optString("league").ifBlank { mk.optString("competition") },
+                    sport = sport
+                )
                 val inPlay = mk.optBoolean("inplay", false) || mk.optBoolean("in_play", false) || mk.optBoolean("live", false)
                 val kickoff = parseInstantSafe(
                     mk.optString("start_time").ifBlank { mk.optString("commence_time") }
@@ -294,7 +314,8 @@ object FanlineWireClient {
                         inPlay = inPlay,
                         homeScore = optNullableInt(mk, "home_score"),
                         awayScore = optNullableInt(mk, "away_score"),
-                        minute = optNullableInt(mk, "minute")
+                        minute = parseMinuteSafe(mk),
+                        providerStatus = mk.optString("status_text").ifBlank { mk.optString("period") }.ifBlank { null }
                     )
                 }
                 for (j in 0 until nestedMarkets.length()) {
@@ -319,12 +340,11 @@ object FanlineWireClient {
                 existing.markets.add(mk)
             } else {
                 if (home.isBlank() || away.isBlank()) continue
-                val league = mk.optString("league")
-                    .ifBlank { mk.optString("competition") }
-                    .ifBlank { mk.optString("sport") }
-                    .ifBlank { "FanDuel Sportsbook" }
-                    .trim()
-                val sport = mapSport(mk.optString("sport").ifBlank { league })
+                val sport = mapSport(mk.optString("sport").ifBlank { mk.optString("league") })
+                val league = resolveLeagueName(
+                    rawLeague = mk.optString("league").ifBlank { mk.optString("competition") },
+                    sport = sport
+                )
                 val inPlay = mk.optBoolean("inplay", false) || mk.optBoolean("in_play", false) || mk.optBoolean("live", false)
                 val kickoff = parseInstantSafe(
                     mk.optString("start_time")
@@ -342,10 +362,28 @@ object FanlineWireClient {
                     inPlay = inPlay,
                     homeScore = optNullableInt(mk, "home_score"),
                     awayScore = optNullableInt(mk, "away_score"),
-                    minute = optNullableInt(mk, "minute"),
+                    minute = parseMinuteSafe(mk),
+                    providerStatus = mk.optString("status_text").ifBlank { mk.optString("period") }.ifBlank { null },
                     markets = mutableListOf(mk)
                 )
             }
+        }
+    }
+
+    private fun resolveLeagueName(rawLeague: String, sport: SportMapping): String {
+        val cleaned = rawLeague.trim()
+        if (cleaned.isNotBlank() && !cleaned.equals("FanDuel Sportsbook", ignoreCase = true)) {
+            return cleaned
+        }
+        return when (sport.sportSlug) {
+            "football" -> "International Football"
+            "basketball" -> "Pro Basketball"
+            "hockey" -> "Pro Ice Hockey"
+            "tennis" -> "ATP / WTA Tour"
+            "american_football" -> "Pro Football"
+            "baseball" -> "Pro Baseball"
+            "handball" -> "Pro Handball"
+            else -> "${sport.sportName} Live"
         }
     }
 
@@ -358,9 +396,8 @@ object FanlineWireClient {
     ): List<Market> {
         if (rawMarkets.isEmpty()) return emptyList()
 
-        val result = mutableListOf<Market>()
-        val seenMarketNames = hashSetOf<String>()
-        var sortOrder = 2
+        // Group odds by normalized market name so alternative lines/totals merge cleanly without dropping markets
+        val marketBuckets = linkedMapOf<String, MutableList<Odd>>()
 
         rawMarkets.forEachIndexed { idx, mk ->
             val rawName = mk.optString("market_name")
@@ -394,14 +431,16 @@ object FanlineWireClient {
             val marketName = when {
                 isMainMoneyline && (sportSlug == "football" || sportSlug == "handball" || is3WayMoneyline || selectionsArr.length() == 3) -> "1X2"
                 isMainMoneyline -> "Moneyline"
+                rawName.equals("Both Teams to Score", ignoreCase = true) || rawName.equals("BTTS", ignoreCase = true) -> "Both Teams To Score"
+                rawName.equals("Double Chance", ignoreCase = true) -> "Double Chance"
+                rawName.equals("Draw No Bet", ignoreCase = true) -> "Draw No Bet"
                 rawName.isNotBlank() -> rawName
                 else -> "Market ${idx + 1}"
             }
 
-            if (!seenMarketNames.add(marketName)) return@forEachIndexed
-
             val totalCount = selectionsArr.length()
-            val odds = mutableListOf<Odd>()
+            val bucket = marketBuckets.getOrPut(marketName) { mutableListOf() }
+
             for (j in 0 until totalCount) {
                 val sel = selectionsArr.optJSONObject(j) ?: continue
                 val selStatus = sel.optString("status").trim().uppercase(Locale.ROOT)
@@ -419,8 +458,8 @@ object FanlineWireClient {
                     ""
                 }
 
-                val (label, order) = if (marketName == "1X2") {
-                    when {
+                val (label, order) = when {
+                    marketName == "1X2" -> when {
                         rawSelName.equals(home, ignoreCase = true) || rawSelName == "1" -> "1" to 1
                         rawSelName.equals("Draw", ignoreCase = true) ||
                             rawSelName.equals("Tie", ignoreCase = true) ||
@@ -434,8 +473,7 @@ object FanlineWireClient {
                         rawSelName.isBlank() && totalCount == 2 -> if (j == 0) "1" to 1 else "2" to 2
                         else -> rawSelName.ifBlank { "${j + 1}" } to (j + 1)
                     }
-                } else if (marketName == "Moneyline") {
-                    when {
+                    marketName == "Moneyline" -> when {
                         rawSelName.equals(home, ignoreCase = true) -> "1" to 1
                         rawSelName.equals("Draw", ignoreCase = true) || rawSelName.equals("Tie", ignoreCase = true) -> "X" to 2
                         rawSelName.equals(away, ignoreCase = true) -> "2" to 3
@@ -447,22 +485,48 @@ object FanlineWireClient {
                         }
                         else -> rawSelName.ifBlank { "${j + 1}" } to (j + 1)
                     }
-                } else if (marketName.contains("Total", ignoreCase = true) && rawSelName.isBlank() && totalCount == 2) {
-                    if (j == 0) "Over" to 1 else "Under" to 2
-                } else if (marketName.contains("Spread", ignoreCase = true) && rawSelName.isBlank() && totalCount == 2) {
-                    if (j == 0) "1 (Spread)" to 1 else "2 (Spread)" to 2
-                } else {
-                    val base = rawSelName.ifBlank { if (totalCount == 2) if (j == 0) "1" else "2" else "Pick ${j + 1}" }
-                    val formatted = if (handicap.isNotBlank() && !base.contains(handicap)) "$base ($handicap)" else base
-                    formatted to (j + 1)
+                    marketName.contains("Total", ignoreCase = true) || marketName.contains("Over/Under", ignoreCase = true) -> {
+                        val side = when {
+                            rawSelName.contains("Over", ignoreCase = true) -> "Over"
+                            rawSelName.contains("Under", ignoreCase = true) -> "Under"
+                            rawSelName.isBlank() && totalCount == 2 -> if (j == 0) "Over" else "Under"
+                            else -> rawSelName
+                        }
+                        val formatted = if (handicap.isNotBlank() && !side.contains(handicap)) "$side $handicap".trim() else side
+                        val ord = if (side.startsWith("Over", ignoreCase = true)) (j + 1) * 2 else (j + 1) * 2 + 1
+                        formatted to ord
+                    }
+                    marketName.contains("Spread", ignoreCase = true) || marketName.contains("Handicap", ignoreCase = true) -> {
+                        val side = when {
+                            rawSelName.equals(home, ignoreCase = true) -> "1"
+                            rawSelName.equals(away, ignoreCase = true) -> "2"
+                            rawSelName.isBlank() && totalCount == 2 -> if (j == 0) "1" else "2"
+                            else -> rawSelName
+                        }
+                        val formatted = if (handicap.isNotBlank() && !side.contains(handicap)) "$side ($handicap)" else side
+                        formatted to (j + 1)
+                    }
+                    marketName.equals("Both Teams To Score", ignoreCase = true) -> {
+                        val l = when {
+                            rawSelName.contains("Yes", ignoreCase = true) -> "Yes"
+                            rawSelName.contains("No", ignoreCase = true) -> "No"
+                            else -> rawSelName.ifBlank { if (j == 0) "Yes" else "No" }
+                        }
+                        l to (if (l == "Yes") 1 else 2)
+                    }
+                    else -> {
+                        val base = rawSelName.ifBlank { if (totalCount == 2) if (j == 0) "1" else "2" else "Pick ${j + 1}" }
+                        val formatted = if (handicap.isNotBlank() && !base.contains(handicap)) "$base ($handicap)" else base
+                        formatted to (j + 1)
+                    }
                 }
 
                 val selId = sel.optString("selection_id")
                     .ifBlank { sel.optString("id") }
-                    .ifBlank { "${idx}_$j" }
+                    .ifBlank { "${idx}_${j}_${slugify(handicap)}" }
                 val marketId = mk.optString("market_id").ifBlank { slugify(marketName) }
 
-                odds.add(
+                bucket.add(
                     Odd(
                         id = "$matchId-$marketId-$selId",
                         label = label,
@@ -472,23 +536,44 @@ object FanlineWireClient {
                     )
                 )
             }
-
-            val finalOdds = odds.distinctBy { it.label }.sortedBy { it.sort }
-            if (finalOdds.isEmpty()) return@forEachIndexed
-
-            val mkSort = if (isMainMoneyline) 1 else sortOrder++
-            result.add(
-                Market(
-                    id = "$matchId-mk-${slugify(marketName)}",
-                    name = marketName,
-                    status = "open",
-                    sort = mkSort,
-                    odds = finalOdds
-                )
-            )
         }
 
-        return result.sortedBy { it.sort }
+        return marketBuckets.entries.mapNotNull { (marketName, oddsList) ->
+            val finalOdds = oddsList.distinctBy { it.label }.sortedBy { it.sort }
+            if (finalOdds.isEmpty()) return@mapNotNull null
+            Market(
+                id = "$matchId-mk-${slugify(marketName)}",
+                name = marketName,
+                status = "open",
+                sort = marketSortPriority(marketName),
+                odds = finalOdds
+            )
+        }.sortedWith(compareBy<Market> { it.sort }.thenBy { it.name })
+    }
+
+    private fun marketSortPriority(name: String): Int {
+        val l = name.lowercase(Locale.ROOT)
+        return when {
+            l == "1x2" || l == "moneyline" -> 1
+            l.contains("double chance") -> 2
+            l.contains("total") || l.contains("over/under") -> 3
+            l.contains("spread") || l.contains("handicap") -> 4
+            l.contains("both teams") || l == "btts" -> 5
+            l.contains("1st") || l.contains("half") || l.contains("quarter") || l.contains("period") -> 7
+            else -> 10
+        }
+    }
+
+    private fun parseMinuteSafe(obj: JSONObject): Int? {
+        val keys = listOf("minute", "live_minute", "elapsed", "clock", "timer")
+        for (k in keys) {
+            if (obj.has(k) && !obj.isNull(k)) {
+                val raw = obj.optString(k).trim()
+                val num = Regex("^(\\d{1,3})").find(raw)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (num != null && num > 0) return num.coerceAtMost(130)
+            }
+        }
+        return null
     }
 
     private fun extractDecimalOdds(sel: JSONObject): Double? {
@@ -576,7 +661,7 @@ object FanlineWireClient {
         }
     }
 
-    private fun inferLeagueRegion(league: String): String {
+    private fun inferLeagueRegion(league: String, sportSlug: String): String {
         val l = league.lowercase(Locale.ROOT)
         return when {
             l.contains("nfl") || l.contains("nba") || l.contains("nhl") || l.contains("mlb") || l.contains("ncaa") || l.contains("mls") || l.contains("wnba") -> "USA"
@@ -585,13 +670,14 @@ object FanlineWireClient {
             l.contains("la liga") -> "Spain"
             l.contains("serie a") -> "Italy"
             l.contains("bundesliga") -> "Germany"
+            sportSlug == "basketball" || sportSlug == "hockey" || sportSlug == "american_football" || sportSlug == "baseball" -> "USA / Pro"
             else -> "International"
         }
     }
 
     private fun isTopLeague(league: String): Boolean {
         val l = league.lowercase(Locale.ROOT)
-        return listOf("nfl", "nba", "nhl", "mlb", "premier league", "champions league", "mls", "atp", "wta", "soccer", "basketball").any { l.contains(it) }
+        return listOf("nfl", "nba", "nhl", "mlb", "premier league", "champions league", "mls", "atp", "wta", "soccer", "basketball", "pro").any { l.contains(it) }
     }
 
     private fun requestJson(urlStr: String, apiKey: String?): Any {

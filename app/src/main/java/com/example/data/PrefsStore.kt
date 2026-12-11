@@ -32,6 +32,8 @@ class PrefsStore(private val context: Context) {
         val QUICK_STAKES = stringPreferencesKey("quick_stakes")
         val SECURITY_SETTINGS = stringPreferencesKey("security_settings")
         val CASINO_SOUND_ENABLED = booleanPreferencesKey("casino_sound_enabled")
+        val MOVIODDS_API_KEY = stringPreferencesKey("moviodds_api_key")
+        val FANLINE_API_KEY = stringPreferencesKey("fanline_api_key")
     }
 
     val lang: Flow<Lang> = context.dataStore.data.map { prefs ->
@@ -44,6 +46,14 @@ class PrefsStore(private val context: Context) {
 
     val casinoSoundEnabled: Flow<Boolean> = context.dataStore.data.map { prefs ->
         prefs[Keys.CASINO_SOUND_ENABLED] ?: true
+    }
+
+    val moviOddsApiKey: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[Keys.MOVIODDS_API_KEY] ?: ""
+    }
+
+    val fanlineApiKey: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[Keys.FANLINE_API_KEY] ?: ""
     }
 
     val selections: Flow<List<Selection>> = context.dataStore.data.map { prefs ->
@@ -138,6 +148,14 @@ class PrefsStore(private val context: Context) {
 
     suspend fun setCasinoSoundEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.CASINO_SOUND_ENABLED] = enabled }
+    }
+
+    suspend fun setMoviOddsApiKey(key: String) {
+        context.dataStore.edit { it[Keys.MOVIODDS_API_KEY] = key.trim() }
+    }
+
+    suspend fun setFanlineApiKey(key: String) {
+        context.dataStore.edit { it[Keys.FANLINE_API_KEY] = key.trim() }
     }
 
     suspend fun setQuickStakes(values: List<Int>) {
